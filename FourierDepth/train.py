@@ -1,8 +1,13 @@
 """GPU training entry. Uses NightTrace training splits only, then its original test pipeline."""
 import argparse
+import hashlib
 import importlib.util
+import json
 import math
+import os
+import platform
 import random
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -76,6 +81,7 @@ def train(args, configs):
     model = FourierDepth(weights, args.size).cuda().train()
     params = list(model.delta.parameters())
     print("weights", weights, "trainable", sum(p.numel() for p in params))
+    write_experiment_record(args, configs, weights, params)
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.01)
     path = args.out / "latest.pt"
     start = 0
@@ -133,27 +139,82 @@ def recipe(args):
     return {k:v for k,v in vars(args).items() if k not in ("out","workers","no_test")}
 
 
+def sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def write_experiment_record(args, configs, weights, params):
+    split_files = []
+    for cfg in configs:
+        data = cfg["data"]
+        root = project_path(data["root"])
+        if data["name"] == "nuscenes":
+            files = [root/data.get("split_dir", "splits")/(s+"_train_split.txt")
+                     for s in ("day", "night")]
+        else:
+            files = [root/data[s+"_package"]/("train_split.txt")
+                     for s in ("day", "night")]
+        split_files.extend(files)
+    record = {
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "status": "training",
+        "recipe": recipe(args),
+        "output": str(args.out),
+        "nighttrace_root": str(ROOT),
+        "source_revision": os.environ.get("FOURIERDEPTH_REVISION", "unknown"),
+        "model": "FourierDepth DAV2-L + DGM + CSR",
+        "trainable_parameters": sum(p.numel() for p in params),
+        "base_weights": {"path": str(weights), "bytes": weights.stat().st_size},
+        "splits": [{"path": str(p), "sha256": sha256(p)} for p in split_files],
+        "environment": {
+            "python": platform.python_version(),
+            "torch": torch.__version__,
+            "cuda": torch.version.cuda,
+            "cudnn": torch.backends.cudnn.version(),
+            "numpy": np.__version__,
+            "device": torch.cuda.get_device_name(),
+        },
+        "code_sha256": {p.name: sha256(p) for p in (HERE/"model.py", HERE/"train.py")},
+        "metrics": {
+            "dav2": [str(args.out/"dav2"/d/"metrics.json") for d in ("nuscenes", "robotcar")],
+            "fourierdepth": [str(args.out/"fourierdepth"/d/"metrics.json") for d in ("nuscenes", "robotcar")],
+        },
+    }
+    target = args.out/"experiment.json"
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    tmp.replace(target)
+
+
 def test_final(args, files):
     from evaluation.protocol import evaluate_records
+    import models.depth_net as depth_module
     spec = importlib.util.spec_from_file_location("nighttrace_test", ROOT/"test.py")
     nt = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(nt)
-    original = nt.DepthNet
+    original = depth_module.DepthNet
     state = torch.load(args.out/"latest.pt", map_location="cpu", weights_only=True)
     def trained(**kwargs):
         net = FourierDepth(**kwargs)
         net.delta.load_state_dict(state["delta"], strict=True)
         return net
-    for tag, factory in (("dav2",original), ("fourierdepth",trained)):
-        nt.DepthNet = factory
-        for file in files:
-            cfg = load_config(file)
-            ev = cfg["eval"]
-            dest = args.out/tag/file.stem
-            nt.run(str(file), str(dest), split_override="night")
-            print(tag, file.stem, evaluate_records(str(dest), str(dest/"metrics.json"),
-                  ev.get("align","median"), ev["min_depth"], ev["max_depth"],
-                  dataset=cfg["data"]["name"]), flush=True)
+    try:
+        for tag, factory in (("dav2",original), ("fourierdepth",trained)):
+            depth_module.DepthNet = factory
+            for file in files:
+                cfg = load_config(file)
+                ev = cfg["eval"]
+                dest = args.out/tag/file.stem
+                nt.run(str(file), str(dest), split_override="night")
+                print(tag, file.stem, evaluate_records(str(dest), str(dest/"metrics.json"),
+                      ev.get("align","median"), ev["min_depth"], ev["max_depth"],
+                      dataset=cfg["data"]["name"]), flush=True)
+    finally:
+        depth_module.DepthNet = original
 
 
 if __name__ == "__main__":

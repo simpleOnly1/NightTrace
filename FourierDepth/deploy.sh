@@ -19,14 +19,26 @@ for f in model.py train.py gpu1.sh; do
   fi
 done
 bash -n "$stage/gpu1.sh"
-python - "$stage" <<'PY'
+python_bin="${PYTHON:-}"
+if [[ -z "$python_bin" ]]; then
+  python_bin=$(command -v python || true)
+fi
+if [[ -z "$python_bin" && -x /opt/conda/bin/python ]]; then
+  python_bin=/opt/conda/bin/python
+fi
+[[ -n "$python_bin" ]] || { echo "Python interpreter not found"; exit 1; }
+"$python_bin" - "$stage" <<'PY'
 import sys, pathlib
 for p in pathlib.Path(sys.argv[1]).glob("*.py"):
     compile(p.read_bytes(), str(p), "exec")
 PY
 mkdir -p "$dest/runs"
 for f in model.py train.py gpu1.sh; do
-  if [[ ! -e "$dest/$f" ]]; then ln "$stage/$f" "$dest/$f"; fi
+  if [[ ! -e "$dest/$f" ]]; then
+    mode=0644
+    [[ "$f" == gpu1.sh ]] && mode=0755
+    install -m "$mode" "$stage/$f" "$dest/$f"
+  fi
 done
 cd "$dest"
 log=$(mktemp "$dest/runs/start-XXXXXXXX.log")

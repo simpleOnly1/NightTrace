@@ -19,4 +19,12 @@ exec 9>"$here/runs/gpu1.lock"
 flock -n 9 || { echo "FourierDepth already running from this directory"; exit 1; }
 log="$here/runs/gpu1-$(date +%Y%m%d-%H%M%S).log"
 echo "Log $log"
-python -u "$here/train.py" "$@" 2>&1 | tee -a "$log"
+python_bin="${PYTHON:-}"
+if [[ -z "$python_bin" ]]; then
+    python_bin=$(command -v python || true)
+fi
+if [[ -z "$python_bin" && -x /opt/conda/bin/python ]]; then
+    python_bin=/opt/conda/bin/python
+fi
+[[ -n "$python_bin" ]] || { echo "Python interpreter not found"; exit 1; }
+exec "$python_bin" -u "$here/train.py" "$@" 2>&1 | tee -a "$log"
