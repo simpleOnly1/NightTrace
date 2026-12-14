@@ -1,0 +1,182 @@
+"""GPU training entry. Uses NightTrace training splits only, then its original test pipeline."""
+import argparse
+import importlib.util
+import math
+import random
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+
+from model import FourierDepth, ROOT, HERE
+from utils.config import load_config, project_path
+from datasets import make_dataset
+
+
+def stream(cfg, split, args, index, start):
+    data = dict(cfg, data=dict(cfg["data"], offsets=[]))
+    ds = make_dataset(data, split=split, training=True)
+    print(data["data"]["name"], split, len(ds), "training frames", flush=True)
+    if not len(ds):
+        raise ValueError("Empty train split")
+    # Counter-based batch selection permits exact restart without replaying earlier batches.
+    def batches():
+        for step in range(start, args.steps):
+            if schedule(step) == index:
+                rng = random.Random(args.seed + step)
+                yield [rng.randrange(len(ds)) for _ in range(args.batch)]
+    return iter(DataLoader(ds, batch_sampler=batches(), num_workers=args.workers,
+                           pin_memory=True, generator=torch.Generator().manual_seed(args.seed+index)))
+
+
+def schedule(step):
+    # 0/1 synthetic pairs, 2/3 real night, last two clean replay
+    return (0,1,2,3,0,1,0,1,2,3,0,1,0,1,0,1)[step % 16]
+
+
+def degrade(x, real):
+    b, _, h, w = x.shape
+    def rand():
+        return torch.rand(b, 1, 1, 1, device=x.device)
+    if real:
+        return (x.pow(0.9+0.3*rand()) + torch.randn_like(x)*rand()*0.012).clamp(0,1)
+    y = x.pow(2.2)
+    angle = 2*math.pi*rand()
+    length = (rand()*20) * (rand() < 0.8)
+    dx, dy = length*angle.cos()/w, length*angle.sin()/h
+    yy, xx = torch.meshgrid(torch.linspace(-1,1,h,device=x.device),
+                            torch.linspace(-1,1,w,device=x.device), indexing="ij")
+    grid = torch.stack((xx, yy), -1)[None]
+    motion = torch.cat((dx,dy),1).permute(0,2,3,1)
+    blur = sum(F.grid_sample(y, grid + motion*(i/8), padding_mode="border",
+                             align_corners=True) for i in range(-8,9))/17
+    z = blur*(0.035 + 0.44*rand().square())
+    dist = ((xx+1-2*rand())*w/h).square() + (yy+1-1.5*rand()).square()
+    z = z + (rand()<0.55)*rand()*torch.exp(-dist/(0.002+0.044*rand()))
+    sigma = (z/(300+1700*rand())+(0.0003+0.002*rand()).square()).sqrt()
+    return (z+sigma*torch.randn_like(z)).clamp(0,1).pow(1/2.2)
+
+
+def shape_loss(pred, target):
+    # Relative inverse-depth units. Retain an absolute anchor for clean replay.
+    scale = target.mean((2,3), keepdim=True).clamp_min(1e-3)
+    err = (pred-target)/scale
+    loss = err.abs().mean()
+    for s in (1, 4, 16):
+        d = F.avg_pool2d(err, s)
+        loss = loss + 0.25*(d.diff(dim=2).abs().mean()+d.diff(dim=3).abs().mean())
+    return loss
+
+
+def train(args, configs):
+    m = configs[0]["model"]
+    weights = project_path(m["weights"])
+    model = FourierDepth(weights, args.size).cuda().train()
+    params = list(model.delta.parameters())
+    print("weights", weights, "trainable", sum(p.numel() for p in params))
+    opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.01)
+    path = args.out / "latest.pt"
+    start = 0
+    if path.exists():
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        if state["recipe"] != recipe(args):
+            raise RuntimeError("Training settings changed. Select a new --out.")
+        model.delta.load_state_dict(state["delta"])
+        opt.load_state_dict(state["optimizer"])
+        start = state["step"]
+        print("Restored step", start)
+    streams = [stream(c, split, args, i+2*j, start)
+               for j,split in enumerate(("day","night")) for i,c in enumerate(configs)]
+    amp = torch.cuda.is_bf16_supported()
+    for step in range(start,args.steps):
+        torch.manual_seed(args.seed+step)
+        random.seed(args.seed+step)
+        np.random.seed(args.seed+step)
+        i = schedule(step)
+        x = next(streams[i])["image"].cuda(non_blocking=True)
+        if random.random() < 0.5:
+            x = x.flip(-1)
+        replay = step % 16 >= 14
+        y = x if replay else degrade(x, i>=2)
+        lr = args.lr * min(1.,(step+1)/min(250,max(1,args.steps//10))) * (
+            0.55 + 0.45*math.cos(math.pi*step/args.steps))
+        opt.param_groups[0]["lr"] = lr
+        opt.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+            with torch.no_grad():
+                target = model.base(x)["raw_relative"].float()
+            pred = model(y)["raw_relative"]
+        loss = shape_loss(pred, target) * (0.3 if i>=2 else 1.)
+        if not torch.isfinite(loss):
+            raise FloatingPointError(f"Nonfinite loss at step {step}")
+        loss.backward()
+        norm = torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
+        if step == 0:
+            for key, block in model.delta.items():
+                if not any(p.grad is not None and p.grad.abs().max().item()>0
+                           for p in block.parameters()):
+                    raise RuntimeError(f"No initial gradient for {key}")
+        opt.step()
+        if step % 25 == 0 or step < 5 or step+1 == args.steps:
+            print(f"step={step+1} stream={i} loss={loss.item():.5f} grad={norm:.4g} "
+                  f"lr={lr:.3g} peak={torch.cuda.max_memory_allocated()/2**30:.2f}GiB", flush=True)
+        if (step+1)%250 == 0 or step+1 == args.steps or step==0:
+            tmp = path.with_suffix(".tmp")
+            torch.save(dict(step=step+1, delta=model.delta.state_dict(),
+                            optimizer=opt.state_dict(), recipe=recipe(args)), tmp)
+            tmp.replace(path)
+
+
+def recipe(args):
+    return {k:v for k,v in vars(args).items() if k not in ("out","workers","no_test")}
+
+
+def test_final(args, files):
+    from evaluation.protocol import evaluate_records
+    spec = importlib.util.spec_from_file_location("nighttrace_test", ROOT/"test.py")
+    nt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(nt)
+    original = nt.DepthNet
+    state = torch.load(args.out/"latest.pt", map_location="cpu", weights_only=True)
+    def trained(**kwargs):
+        net = FourierDepth(**kwargs)
+        net.delta.load_state_dict(state["delta"], strict=True)
+        return net
+    for tag, factory in (("dav2",original), ("fourierdepth",trained)):
+        nt.DepthNet = factory
+        for file in files:
+            cfg = load_config(file)
+            ev = cfg["eval"]
+            dest = args.out/tag/file.stem
+            nt.run(str(file), str(dest), split_override="night")
+            print(tag, file.stem, evaluate_records(str(dest), str(dest/"metrics.json"),
+                  ev.get("align","median"), ev["min_depth"], ev["max_depth"],
+                  dataset=cfg["data"]["name"]), flush=True)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--out",type=Path,default=HERE/"runs"/"vitl")
+    p.add_argument("--steps",type=int,default=12000)
+    p.add_argument("--batch",type=int,default=2)
+    p.add_argument("--workers",type=int,default=1)
+    p.add_argument("--lr",type=float,default=1e-4)
+    p.add_argument("--size",type=int,default=392)
+    p.add_argument("--seed",type=int,default=42)
+    p.add_argument("--no-test",action="store_true")
+    args = p.parse_args()
+    if min(args.steps, args.batch, args.size) < 1:
+        p.error("steps, batch and size must be positive")
+    args.out = args.out.resolve()
+    args.out.mkdir(parents=True, exist_ok=True)
+    files = [ROOT/"config"/(d+".yaml") for d in ("nuscenes","robotcar")]
+    configs = [load_config(f) for f in files]
+    if len({project_path(c["model"]["weights"]).resolve() for c in configs}) != 1:
+        raise ValueError("Both datasets must use the same DAV2-L teacher")
+    print(torch.cuda.get_device_name(), "NightTrace:", ROOT, vars(args))
+    train(args, configs)
+    if not args.no_test:
+        torch.cuda.empty_cache()
+        test_final(args, files)
