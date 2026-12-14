@@ -3,7 +3,7 @@ set -euo pipefail
 cd /080226/Nighttime_Depth_Estimation
 export NIGHTTRACE="$PWD/NightTrace"
 dest="$PWD/FourierDepth"
-rev=450cbd440c0ee7d4bb442aa11fa23bcdae0b0295
+rev=7395bb1f558a865d5062587da853fe50b770daaa
 url="https://raw.githubusercontent.com/simpleOnly1/NightTrace/$rev/FourierDepth"
 for f in config/{nuscenes,robotcar}.yaml models/depth_net.py test.py; do
   [[ -f "$NIGHTTRACE/$f" ]] || { echo "Missing $NIGHTTRACE/$f"; exit 1; }
