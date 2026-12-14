@@ -3,7 +3,7 @@ set -euo pipefail
 cd /080226/Nighttime_Depth_Estimation
 export NIGHTTRACE="$PWD/NightTrace"
 dest="$PWD/FourierDepth"
-rev=8e662c5f73addd27e78ec4077eff56ce1b60f33d
+rev=450cbd440c0ee7d4bb442aa11fa23bcdae0b0295
 url="https://raw.githubusercontent.com/simpleOnly1/NightTrace/$rev/FourierDepth"
 for f in config/{nuscenes,robotcar}.yaml models/depth_net.py test.py; do
   [[ -f "$NIGHTTRACE/$f" ]] || { echo "Missing $NIGHTTRACE/$f"; exit 1; }
@@ -41,6 +41,7 @@ for f in model.py train.py gpu1.sh; do
   fi
 done
 cd "$dest"
+export FOURIERDEPTH_REVISION="$rev"
 log=$(mktemp "$dest/runs/start-XXXXXXXX.log")
 nohup bash ./gpu1.sh "$@" >"$log" 2>&1 </dev/null &
 pid=$!
