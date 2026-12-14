@@ -136,7 +136,8 @@ def train(args, configs):
 
 
 def recipe(args):
-    return {k:v for k,v in vars(args).items() if k not in ("out","workers","no_test")}
+    ignored = ("out", "workers", "no_test", "eval_only", "eval_limit")
+    return {k:v for k,v in vars(args).items() if k not in ignored}
 
 
 def sha256(path):
@@ -180,7 +181,8 @@ def write_experiment_record(args, configs, weights, params):
         },
         "code_sha256": {p.name: sha256(p) for p in (HERE/"model.py", HERE/"train.py")},
         "metrics": {
-            "dav2": [str(args.out/"dav2"/d/"metrics.json") for d in ("nuscenes", "robotcar")],
+            "dav2": [str(HERE/"runs"/("dav2-baseline-" + (str(args.eval_limit) if args.eval_limit else "full"))/d/"metrics.json")
+                     for d in ("nuscenes", "robotcar")],
             "fourierdepth": [str(args.out/"fourierdepth"/d/"metrics.json") for d in ("nuscenes", "robotcar")],
         },
     }
@@ -208,8 +210,16 @@ def test_final(args, files):
             for file in files:
                 cfg = load_config(file)
                 ev = cfg["eval"]
-                dest = args.out/tag/file.stem
-                nt.run(str(file), str(dest), split_override="night")
+                if tag == "dav2":
+                    suffix = str(args.eval_limit) if args.eval_limit else "full"
+                    dest = HERE/"runs"/("dav2-baseline-" + suffix)/file.stem
+                else:
+                    dest = args.out/tag/file.stem
+                complete = all((dest/name).is_file() for name in
+                               ("predictions.npy", "raw_inverse_depth.npy", "index.json"))
+                if not complete:
+                    nt.run(str(file), str(dest), split_override="night",
+                           limit=args.eval_limit)
                 print(tag, file.stem, evaluate_records(str(dest), str(dest/"metrics.json"),
                       ev.get("align","median"), ev["min_depth"], ev["max_depth"],
                       dataset=cfg["data"]["name"]), flush=True)
@@ -227,9 +237,11 @@ if __name__ == "__main__":
     p.add_argument("--size",type=int,default=392)
     p.add_argument("--seed",type=int,default=42)
     p.add_argument("--no-test",action="store_true")
+    p.add_argument("--eval-only",action="store_true")
+    p.add_argument("--eval-limit",type=int,default=0)
     args = p.parse_args()
-    if min(args.steps, args.batch, args.size) < 1:
-        p.error("steps, batch and size must be positive")
+    if min(args.steps, args.batch, args.size) < 1 or args.eval_limit < 0:
+        p.error("steps, batch and size must be positive; eval-limit must be nonnegative")
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
     files = [ROOT/"config"/(d+".yaml") for d in ("nuscenes","robotcar")]
@@ -237,7 +249,12 @@ if __name__ == "__main__":
     if len({project_path(c["model"]["weights"]).resolve() for c in configs}) != 1:
         raise ValueError("Both datasets must use the same DAV2-L teacher")
     print(torch.cuda.get_device_name(), "NightTrace:", ROOT, vars(args))
-    train(args, configs)
-    if not args.no_test:
+    if args.eval_only:
+        if not (args.out/"latest.pt").is_file():
+            p.error("--eval-only requires OUT/latest.pt")
+        test_final(args, files)
+    else:
+        train(args, configs)
+    if not args.no_test and not args.eval_only:
         torch.cuda.empty_cache()
         test_final(args, files)
